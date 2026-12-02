@@ -2683,3 +2683,454 @@ def shell_aligned_q_grid(
     if np.any(np.diff(q_out) <= 0):
         raise RuntimeError("q grid not strictly increasing")
     return q_out
+
+
+# --- Matched atomic and COM structure factors -------------------------------
+
+
+@dataclass(frozen=True)
+class _AppReciprocalSpec:
+    groups: list[np.ndarray]
+    atom_order: np.ndarray
+    starts: np.ndarray
+    masses: Optional[np.ndarray]
+    center: str
+    unwrap: bool
+    wspec: _WeightSpec
+    element_symbols: tuple[str, ...]
+    q_ref: np.ndarray
+    q_edges: Optional[np.ndarray]
+    shell_m: Optional[np.ndarray]
+    shell_vectors: Optional[np.ndarray]
+    shell_bins: Optional[np.ndarray]
+    qvec_block: int
+    blas_threads: int
+
+
+_G_APP_RECIP_SPEC: Optional[_AppReciprocalSpec] = None
+_G_APP_RECIP_THREAD_LIMIT = None
+
+
+def _init_app_recip_worker(spec: _AppReciprocalSpec) -> None:
+    global _G_APP_RECIP_SPEC, _G_APP_RECIP_THREAD_LIMIT
+    _G_APP_RECIP_SPEC = spec
+    try:
+        from threadpoolctl import threadpool_limits
+    except ImportError:
+        return
+    _G_APP_RECIP_THREAD_LIMIT = threadpool_limits(limits=spec.blas_threads)
+
+
+def _app_cubic_shell_grid(l_nm: float, q_max_nm1: float):
+    """All nonzero integer vectors in nominal cubic shells, with shell indices."""
+    if not np.isfinite(l_nm) or l_nm <= 0:
+        raise ValueError("reference_l_nm must be finite and positive")
+    if not np.isfinite(q_max_nm1) or q_max_nm1 <= 0:
+        raise ValueError("q_max_nm1 must be finite and positive")
+    q0 = 2.0 * np.pi / l_nm
+    nmax = int(np.floor(q_max_nm1 / q0 + 1e-12))
+    if nmax < 1:
+        raise ValueError("q_max_nm1 is below the first reciprocal shell")
+    u = np.arange(-nmax, nmax + 1, dtype=np.int64)
+    h = np.stack(np.meshgrid(u, u, u, indexing="ij"), axis=-1).reshape(-1, 3)
+    m = np.sum(h * h, axis=1)
+    keep = (m > 0) & (q0 * np.sqrt(m) <= q_max_nm1 + 1e-12)
+    h, m = h[keep], m[keep]
+    shell_m, bins = np.unique(m, return_inverse=True)
+    order = np.argsort(bins, kind="stable")
+    return q0 * np.sqrt(shell_m), shell_m, h[order], bins[order]
+
+
+def _app_recip_one_frame_core(xyz_nm, box_nm, spec):
+    """Sum full/N, intra/N, S_COM and actual q for each bin in one frame."""
+    b = _box_lengths_nm(np.asarray(box_nm, dtype=np.float64).reshape(3))
+    if np.any(~np.isfinite(b)) or np.any(b <= 0):
+        raise ValueError("box lengths must be finite and positive")
+    nq = spec.q_ref.size
+    acc = np.zeros((4, nq), dtype=np.float64)
+    cnt = np.zeros(nq, dtype=np.int64)
+    if spec.shell_vectors is not None:
+        # Integer-shell binning is only meaningful for a cubic NPT cell.
+        if not np.allclose(b, b.mean(), rtol=1e-5, atol=1e-7):
+            raise ValueError(
+                "cubic-shell mode requires a cubic box; pass q_nm1 for orthorhombic boxes"
+            )
+        qv = spec.shell_vectors * (2.0 * np.pi / b)[None, :]
+        bins = spec.shell_bins
+        # Exact magnitudes for a cubic box (within the tolerance above).
+        qmag = (2.0 * np.pi / b.mean()) * np.sqrt(spec.shell_m[bins])
+    else:
+        qv, qmag = _q_vectors_cubic_or_ortho(b, float(spec.q_edges[-1]))
+        if qv.size == 0:
+            return acc, cnt
+        bins = np.searchsorted(spec.q_edges, qmag, side="right") - 1
+        keep = (bins >= 0) & (bins < nq)
+        qv, qmag, bins = qv[keep], qmag[keep], bins[keep]
+        if qv.size == 0:
+            return acc, cnt
+        order = np.argsort(bins, kind="stable")
+        qv, qmag, bins = qv[order], qmag[order], bins[order]
+
+    n_prot = len(spec.groups)
+    centers = group_centers_nm(
+        xyz_nm,
+        spec.groups,
+        masses=spec.masses,
+        box_nm=b,
+        center=spec.center,
+        unwrap=spec.unwrap,
+        wrap=True,
+    )
+    # Group atoms contiguously so reduceat obtains one amplitude per protein.
+    x = _wrap_nm(np.asarray(xyz_nm, dtype=np.float64)[spec.atom_order], b)
+    wspec = spec.wspec
+    if wspec.mode == "xray":
+        if _pt_cm is None:
+            raise ImportError("weights='xray' requires periodictable")
+        # Evaluate f at actual |q|, not the nominal bin center.
+        uq, inv = np.unique(qmag, return_inverse=True)
+        ftab = np.stack(
+            [
+                np.asarray(_pt_cm.fxrayatstol(e, uq / (40.0 * np.pi)), dtype=np.float64)
+                for e in spec.element_symbols
+            ],
+            axis=0,
+        )
+        el = wspec.el_id_sel
+    else:
+        w = wspec.w_sel
+
+    for k0 in range(0, qv.shape[0], spec.qvec_block):
+        k1 = min(k0 + spec.qvec_block, qv.shape[0])
+        v, bi = qv[k0:k1], bins[k0:k1]
+        if wspec.mode == "xray":
+            ii = inv[k0:k1]
+            if np.all(ii == ii[0]):
+                w = ftab[el, ii[0]]
+            else:
+                w = ftab[:, ii].T[:, el]
+        phase = v @ x.T
+        trig = np.cos(phase)
+        trig *= w
+        re = np.add.reduceat(trig, spec.starts, axis=1)
+        np.sin(phase, out=trig)
+        trig *= w
+        im = np.add.reduceat(trig, spec.starts, axis=1)
+        full = (re.sum(axis=1) ** 2 + im.sum(axis=1) ** 2) / n_prot
+        intra = np.sum(re**2 + im**2, axis=1) / n_prot
+        cphase = v @ centers.T
+        sq_com = (np.cos(cphase).sum(axis=1) ** 2 + np.sin(cphase).sum(axis=1) ** 2) / n_prot
+        for row, values in enumerate((full, intra, sq_com, qmag[k0:k1])):
+            np.add.at(acc[row], bi, values)
+        np.add.at(cnt, bi, 1)
+    return acc, cnt
+
+
+def _app_recip_one_frame(xyz_nm, box_nm):
+    if _G_APP_RECIP_SPEC is None:
+        raise RuntimeError("apparent structure factor worker not initialized")
+    return _app_recip_one_frame_core(xyz_nm, box_nm, _G_APP_RECIP_SPEC)
+
+
+def _app_recip_mean_sem(arr):
+    """Equal-replicate mean and SEM; omit missing bins, not zero-fill them."""
+    ok = np.isfinite(arr)
+    n = ok.sum(axis=0)
+    mean = np.divide(
+        np.where(ok, arr, 0.0).sum(axis=0), n, out=np.full(arr.shape[1:], np.nan), where=n > 0
+    )
+    ss = np.where(ok, (arr - mean) ** 2, 0.0).sum(axis=0)
+    var_mean = np.divide(ss, n * (n - 1), out=np.full(arr.shape[1:], np.nan), where=n > 1)
+    return mean, np.sqrt(var_mean), n
+
+
+def _app_recip_ratio(num, den):
+    return np.divide(
+        num,
+        den,
+        out=np.full_like(num, np.nan, dtype=float),
+        where=np.isfinite(num) & np.isfinite(den) & (den > 0),
+    )
+
+
+def _app_recip_ratio_jackknife(full, intra):
+    """Paired delete-one-replicate jackknife for ratio of replicate means."""
+    err = np.full(full.shape[1], np.nan)
+    for j in range(full.shape[1]):
+        ok = np.isfinite(full[:, j]) & np.isfinite(intra[:, j]) & (intra[:, j] > 0)
+        a, b = full[ok, j], intra[ok, j]
+        n = a.size
+        if n < 2:
+            continue
+        v = _app_recip_ratio(a.sum() - a, b.sum() - b)
+        if np.all(np.isfinite(v)):
+            err[j] = np.sqrt((n - 1.0) / n * np.sum((v - v.mean()) ** 2))
+    return err
+
+
+def apparent_structure_factor_from_dcd_reciprocal(
+    pdb_file: FileLike,
+    dcd_files: Union[FileLike, Sequence[FileLike]],
+    *,
+    selection: Union[str, Sequence[Sequence[int]]] = "protein",
+    q_nm1: Optional[np.ndarray] = None,
+    q_max_nm1: float = 4.0,
+    reference_l_nm: Optional[float] = None,
+    box_nm: Optional[Sequence[float]] = None,
+    weights: str = "xray",
+    center: str = "com",
+    unwrap: bool = True,
+    stride: int = 1,
+    chunk: int = 200,
+    frame_start: int = 0,
+    frame_stop: Optional[int] = None,
+    qvec_block: int = 128,
+    parallel: Literal["none", "frames"] = "none",
+    n_workers: int = 1,
+    use_processes: bool = True,
+    max_pending_tasks: Optional[int] = None,
+    blas_threads: int = 1,
+    verbose: bool = False,
+) -> dict[str, Any]:
+    """Matched full, intramolecular, and COM scattering of protein groups.
+
+    Each selection group must represent one protein, with no overlapping atoms.
+    For each nonzero periodic reciprocal vector, compute A_k from the atoms of
+    group k, then full = |sum_k A_k|**2/N, intra = sum_k |A_k|**2/N, and
+    S_COM = |sum_k exp(i q.R_k)|**2/N. The apparent structure factor is the
+    ratio of averaged full and intra intensities, NOT an average of ratios.
+
+    q_nm1=None: true integer-shell binning for a cubic (including cubic NPT)
+    box, with nominal shells selected using reference_l_nm (default: first
+    frame's box length) and q_max_nm1. Actual mean q is returned in q_nm1.
+    q_nm1=array: fixed radial bin centers, like the existing reciprocal estimator;
+    supports orthorhombic cells. reference_l_nm is unused in this mode.
+    X-ray factors are evaluated at the actual reciprocal-vector magnitudes.
+    Both +q and -q are included in vector counts, not independent observations.
+
+    Within each DCD, average all contributing vectors over frames, then weight
+    DCDs equally as independent replicates. Empty bins are NaN. Report SEM over
+    replicate means for P, full and S_COM; S_app uncertainty is a paired
+    delete-one-replicate jackknife. One replicate gives NaN uncertainty.
+    frame_start/frame_stop are indices AFTER stride, per DCD, as in the existing
+    mdsim routines. All intensities are per protein (electrons**2 for xray).
+    No solvent-excluded-volume or hydration-layer correction is applied.
+    """
+    dcd_list = _as_file_list(dcd_files)
+    if not dcd_list:
+        raise ValueError("no DCD files provided")
+    if min(int(stride), int(chunk), int(qvec_block), int(n_workers), int(blas_threads)) < 1:
+        raise ValueError("stride, chunk, qvec_block, n_workers and blas_threads must be positive")
+    if int(frame_start) < 0 or (frame_stop is not None and int(frame_stop) <= int(frame_start)):
+        raise ValueError("invalid frame_start/frame_stop")
+    if parallel not in {"none", "frames"}:
+        raise ValueError("parallel must be 'none' or 'frames'")
+    center = str(center).lower()
+    if center not in {"com", "cog"}:
+        raise ValueError("center must be 'com' or 'cog'")
+    if max_pending_tasks is not None and int(max_pending_tasks) < 1:
+        raise ValueError("max_pending_tasks must be positive")
+
+    tmpl, groups, atom_indices, _ = _protein_groups_from_selection(pdb_file, selection)
+    n_prot = len(groups)
+    order = np.concatenate(groups).astype(np.int64)
+    if order.size != len(atom_indices) or np.unique(order).size != order.size:
+        raise ValueError("selection groups must not overlap or contain repeated atoms")
+    starts = np.r_[0, np.cumsum([g.size for g in groups])[:-1]].astype(np.int64)
+    masses = (
+        np.asarray(atom_masses(tmpl)[atom_indices], dtype=np.float64) if center == "com" else None
+    )
+    box_fallback = None if box_nm is None else _box_lengths_nm(box_nm)
+
+    edges = shell_m = h = bins = None
+    if q_nm1 is None:
+        if reference_l_nm is None:
+            b0 = _peek_first_box_nm(dcd_list[0], tmpl, atom_indices, int(stride), box_nm=box_nm)
+            b0 = np.asarray(b0, dtype=float).reshape(3)
+            if not np.allclose(b0, b0.mean(), rtol=1e-5, atol=1e-7):
+                raise ValueError("noncubic box; specify q_nm1 for fixed radial binning")
+            reference_l_nm = float(b0.mean())
+        q, shell_m, h, bins = _app_cubic_shell_grid(float(reference_l_nm), float(q_max_nm1))
+    else:
+        q = np.asarray(q_nm1, dtype=np.float64).reshape(-1)
+        if q.size < 1 or np.any(~np.isfinite(q)) or np.any(q < 0):
+            raise ValueError("q_nm1 must contain finite nonnegative bin centers")
+        edges = _q_edges_from_centers(q)
+
+    # Atomic weights must have the same contiguous group ordering as x.
+    ordered_full = [atom_indices[i] for i in order]
+    wspec = _atomic_weights_for_selection(tmpl, ordered_full, weights=weights, q_nm1=q)
+    symbols = ()
+    if wspec.mode == "xray":
+        keys = sorted(
+            {_element_key(str(getattr(tmpl.atoms[i], "element", "") or "")) for i in ordered_full}
+        )
+        symbols = tuple(_normalize_element_symbol(k) for k in keys)
+    spec = _AppReciprocalSpec(
+        groups,
+        order,
+        starts,
+        masses,
+        center,
+        bool(unwrap),
+        wspec,
+        symbols,
+        q,
+        edges,
+        shell_m,
+        h,
+        bins,
+        int(qvec_block),
+        int(blas_threads),
+    )
+
+    def frames(dcd):
+        for fi, (xyz, box) in enumerate(
+            iter_dcd(dcd, tmpl, chunk=int(chunk), stride=int(stride), atom_indices=atom_indices)
+        ):
+            if fi < int(frame_start):
+                continue
+            if frame_stop is not None and fi >= int(frame_stop):
+                break
+            b = box_fallback if box is None else _box_lengths_nm(box)
+            if b is None:
+                raise ValueError("DCD lacks unit cell; pass box_nm in nm")
+            yield np.asarray(xyz, dtype=np.float64), np.asarray(b, dtype=np.float64)
+
+    rep_values, rep_counts, rep_valid_frames, rep_nframes = [], [], [], []
+    fw = int(n_workers)
+    do_parallel = parallel == "frames" and fw > 1
+    pending_limit = int(max_pending_tasks) if max_pending_tasks is not None else 2 * fw
+    executor = None
+    try:
+        from threadpoolctl import threadpool_limits
+    except ImportError:
+        threadpool_limits = None
+
+    # Apply thread limits once in each process, or around the entire serial/
+    # thread-pool run. Unlike a per-thread context, this cannot race across threads.
+    from contextlib import nullcontext
+
+    def consume_replicate(dcd, ex):
+        sums = np.zeros((4, q.size), dtype=float)
+        counts = np.zeros(q.size, dtype=np.int64)
+        valid_frames = np.zeros(q.size, dtype=np.int64)
+        nframes = 0
+
+        def consume(result):
+            nonlocal nframes
+            a, n = result
+            sums[:] += a
+            counts[:] += n
+            valid_frames[:] += n > 0
+            nframes += 1
+
+        if ex is None:
+            for xyz, b in frames(dcd):
+                consume(_app_recip_one_frame_core(xyz, b, spec))
+        else:
+            pending = set()
+            for xyz, b in frames(dcd):
+                if use_processes:
+                    pending.add(ex.submit(_app_recip_one_frame, xyz, b))
+                else:
+                    pending.add(ex.submit(_app_recip_one_frame_core, xyz, b, spec))
+                if len(pending) >= pending_limit:
+                    done, pending = wait(pending, return_when=FIRST_COMPLETED)
+                    for f in done:
+                        consume(f.result())
+            while pending:
+                done, pending = wait(pending, return_when=FIRST_COMPLETED)
+                for f in done:
+                    consume(f.result())
+        if not nframes:
+            raise ValueError(f"no selected frames in {dcd}")
+        mu = np.divide(
+            sums, counts[None, :], out=np.full_like(sums, np.nan), where=counts[None, :] > 0
+        )
+        return mu, counts, valid_frames, nframes
+
+    try:
+        if do_parallel and use_processes:
+            executor = ProcessPoolExecutor(
+                max_workers=fw, initializer=_init_app_recip_worker, initargs=(spec,)
+            )
+        elif do_parallel:
+            executor = ThreadPoolExecutor(max_workers=fw)
+        context = (
+            threadpool_limits(limits=int(blas_threads))
+            if threadpool_limits is not None
+            else nullcontext()
+        )
+        with context:
+            for dcd in dcd_list:
+                if verbose:
+                    print(f"reading from {dcd}", flush=True)
+                mu, counts, valid_frames, nframes = consume_replicate(dcd, executor)
+                rep_values.append(mu)
+                rep_counts.append(counts)
+                rep_valid_frames.append(valid_frames)
+                rep_nframes.append(nframes)
+                if verbose:
+                    print(f"  processed {nframes} frames", flush=True)
+    finally:
+        if executor is not None:
+            executor.shutdown(wait=True)
+
+    arr = np.stack(rep_values, axis=0)
+    counts = np.stack(rep_counts, axis=0)
+    valid_frames = np.stack(rep_valid_frames, axis=0)
+    full, full_err, nvalid = _app_recip_mean_sem(arr[:, 0, :])
+    intra, intra_err, _ = _app_recip_mean_sem(arr[:, 1, :])
+    sq_com, sq_com_err, _ = _app_recip_mean_sem(arr[:, 2, :])
+    q_actual, _, _ = _app_recip_mean_sem(arr[:, 3, :])
+    inter, inter_err, _ = _app_recip_mean_sem(arr[:, 0, :] - arr[:, 1, :])
+    sq_app = _app_recip_ratio(full, intra)
+    sq_app_err = _app_recip_ratio_jackknife(arr[:, 0, :], arr[:, 1, :])
+    if not np.any(nvalid):
+        raise ValueError("no reciprocal vectors contributed to any bin")
+    return {
+        "format": "apparent_structure_factor_reciprocal_v1",
+        "q_nm1": q_actual,
+        "q": q_actual,
+        "q_nominal_nm1": q,
+        "shell_m": shell_m,
+        "sq_app": sq_app,
+        "sq_app_err": sq_app_err,
+        "sq_app_stderr": sq_app_err,
+        "sq_com": sq_com,
+        "sq_com_err": sq_com_err,
+        "sq_com_stderr": sq_com_err,
+        "sq": sq_app,
+        "sq_err": sq_app_err,
+        "sq_stderr": sq_app_err,
+        "p_mean": intra,
+        "p_stderr": intra_err,
+        "i_full_per_protein": full,
+        "i_full_per_protein_stderr": full_err,
+        "i_inter_per_protein": inter,
+        "i_inter_per_protein_stderr": inter_err,
+        "sq_app_replicates": _app_recip_ratio(arr[:, 0, :], arr[:, 1, :]),
+        "sq_com_replicates": arr[:, 2, :],
+        "p_replicates": arr[:, 1, :],
+        "i_full_per_protein_replicates": arr[:, 0, :],
+        "q_replicates_nm1": arr[:, 3, :],
+        "qvecs_per_bin": counts.sum(axis=0),
+        "qvecs_per_bin_mean": counts.mean(axis=0),
+        "qvecs_per_bin_replicates": counts,
+        "valid_frames_per_bin_replicates": valid_frames,
+        "n_replicates_per_bin": nvalid,
+        "n_blocks": len(dcd_list),
+        "n_proteins": n_prot,
+        "frames_per_block": np.asarray(rep_nframes, dtype=np.int64),
+        "dcd_files": [str(d) for d in dcd_list],
+        "selection": selection,
+        "weights": weights,
+        "center": center,
+        "unwrap": bool(unwrap),
+        "stride": int(stride),
+        "frame_start": int(frame_start),
+        "frame_stop": frame_stop,
+        "reference_l_nm": reference_l_nm if q_nm1 is None else None,
+        "binning": "integer_cubic_shell" if q_nm1 is None else "fixed_q_bins",
+    }
