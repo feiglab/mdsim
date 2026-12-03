@@ -2688,6 +2688,26 @@ def shell_aligned_q_grid(
 # --- Matched atomic and COM structure factors -------------------------------
 
 
+# Effective displaced-solvent volumes in A^3 for explicit atoms.
+# Svergun et al., J. Appl. Cryst. 28, 768-773 (1995), Table 1.
+# H/C/N/O: Fraser et al. (1978); S/P: radius-derived tabulated values.
+_XRAY_DISPLACED_VOLUMES_A3 = {
+    "H": 5.15,
+    "C": 16.44,
+    "N": 2.49,
+    "O": 9.13,
+    "S": 19.86,
+    "P": 5.73,
+}
+
+
+def _xray_displaced_solvent_factors(q_nm1, volumes_a3, solvent_density_e_a3):
+    """Gaussian displaced-solvent amplitudes (electrons), element by q."""
+    q_a1 = np.asarray(q_nm1, dtype=np.float64).reshape(1, -1) * 0.1
+    v = np.asarray(volumes_a3, dtype=np.float64).reshape(-1, 1)
+    return solvent_density_e_a3 * v * np.exp(-(q_a1**2) * v ** (2.0 / 3.0) / (4.0 * np.pi))
+
+
 @dataclass(frozen=True)
 class _AppReciprocalSpec:
     groups: list[np.ndarray]
@@ -2705,6 +2725,8 @@ class _AppReciprocalSpec:
     shell_bins: Optional[np.ndarray]
     qvec_block: int
     blas_threads: int
+    displaced_volumes_a3: Optional[np.ndarray] = None
+    solvent_density_e_a3: float = 0.334
 
 
 _G_APP_RECIP_SPEC: Optional[_AppReciprocalSpec] = None
@@ -2796,6 +2818,10 @@ def _app_recip_one_frame_core(xyz_nm, box_nm, spec):
             ],
             axis=0,
         )
+        if spec.displaced_volumes_a3 is not None:
+            ftab -= _xray_displaced_solvent_factors(
+                uq, spec.displaced_volumes_a3, spec.solvent_density_e_a3
+            )
         el = wspec.el_id_sel
     else:
         w = wspec.w_sel
@@ -2878,6 +2904,8 @@ def apparent_structure_factor_from_dcd_reciprocal(
     reference_l_nm: Optional[float] = None,
     box_nm: Optional[Sequence[float]] = None,
     weights: str = "xray",
+    solvent_density_e_a3: float = 0.334,
+    excluded_volume_scale: float = 1.0,
     center: str = "com",
     unwrap: bool = True,
     stride: int = 1,
@@ -2914,7 +2942,14 @@ def apparent_structure_factor_from_dcd_reciprocal(
     delete-one-replicate jackknife. One replicate gives NaN uncertainty.
     frame_start/frame_stop are indices AFTER stride, per DCD, as in the existing
     mdsim routines. All intensities are per protein (electrons**2 for xray).
-    No solvent-excluded-volume or hydration-layer correction is applied.
+    weights="xray_solvent" subtracts Gaussian displaced-solvent amplitudes
+    using CRYSOL Table 1 elemental volumes for explicit H/C/N/O/S/P atoms.
+    Every selected protein must contain explicit hydrogens; heavy-atom-only
+    input is not supported in this mode. solvent_density_e_a3 is in electrons
+    per A^3; excluded_volume_scale multiplies each tabulated volume (not radius)
+    before both the amplitude and Gaussian width are computed. These options
+    affect only xray_solvent. No hydration-layer or ion-contrast correction
+    is applied. The original xray, z and unity modes are unchanged.
     """
     dcd_list = _as_file_list(dcd_files)
     if not dcd_list:
@@ -2959,13 +2994,48 @@ def apparent_structure_factor_from_dcd_reciprocal(
 
     # Atomic weights must have the same contiguous group ordering as x.
     ordered_full = [atom_indices[i] for i in order]
-    wspec = _atomic_weights_for_selection(tmpl, ordered_full, weights=weights, q_nm1=q)
+    mode = str(weights).strip().lower()
+    solvent = mode == "xray_solvent"
+    volumes_a3 = None
+    volume_by_protein = None
+    contrast_by_protein = None
+    density = float(solvent_density_e_a3)
+    volume_scale = float(excluded_volume_scale)
+    if solvent:
+        if not np.isfinite(density) or density < 0:
+            raise ValueError("solvent_density_e_a3 must be finite and nonnegative")
+        if not np.isfinite(volume_scale) or volume_scale <= 0:
+            raise ValueError("excluded_volume_scale must be finite and positive")
+        atom_elements = [
+            str(getattr(tmpl.atoms[i], "element", "") or "").strip().upper() for i in ordered_full
+        ]
+        unsupported = sorted(set(atom_elements) - set(_XRAY_DISPLACED_VOLUMES_A3))
+        if unsupported:
+            raise ValueError(f"unsupported or missing elements for xray_solvent: {unsupported}")
+        ends = np.r_[starts[1:], len(ordered_full)]
+        for start, end in zip(starts, ends):
+            if "H" not in atom_elements[int(start) : int(end)]:
+                raise ValueError("xray_solvent requires explicit H atoms in each protein")
+    wspec = _atomic_weights_for_selection(
+        tmpl, ordered_full, weights="xray" if solvent else weights, q_nm1=q
+    )
     symbols = ()
     if wspec.mode == "xray":
         keys = sorted(
             {_element_key(str(getattr(tmpl.atoms[i], "element", "") or "")) for i in ordered_full}
         )
         symbols = tuple(_normalize_element_symbol(k) for k in keys)
+        if solvent:
+            volumes_a3 = volume_scale * np.asarray(
+                [_XRAY_DISPLACED_VOLUMES_A3[k] for k in keys], dtype=np.float64
+            )
+            atom_volumes = volumes_a3[wspec.el_id_sel]
+            volume_by_protein = np.add.reduceat(atom_volumes, starts)
+            # Forward contrast diagnostic using the same atomic form factor library.
+            f0 = np.asarray([float(np.asarray(_pt_cm.fxrayatstol(e, 0.0)).item()) for e in symbols])
+            contrast_by_protein = np.add.reduceat(
+                f0[wspec.el_id_sel] - density * atom_volumes, starts
+            )
     spec = _AppReciprocalSpec(
         groups,
         order,
@@ -2982,6 +3052,8 @@ def apparent_structure_factor_from_dcd_reciprocal(
         bins,
         int(qvec_block),
         int(blas_threads),
+        displaced_volumes_a3=volumes_a3,
+        solvent_density_e_a3=density,
     )
 
     def frames(dcd):
@@ -3126,6 +3198,11 @@ def apparent_structure_factor_from_dcd_reciprocal(
         "dcd_files": [str(d) for d in dcd_list],
         "selection": selection,
         "weights": weights,
+        "solvent_density_e_a3": density if solvent else None,
+        "excluded_volume_scale": volume_scale if solvent else None,
+        "excluded_volume_a3_by_protein": volume_by_protein,
+        "excluded_volume_a3_per_protein": (float(volume_by_protein.mean()) if solvent else None),
+        "forward_contrast_e_by_protein": contrast_by_protein,
         "center": center,
         "unwrap": bool(unwrap),
         "stride": int(stride),
