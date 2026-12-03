@@ -227,7 +227,7 @@ def print_element_counts(
     pdb_file: FileLike,
     selection: Union[str, list[list[int]]] = "protein",
     *,
-    top_n: int | None = None,
+    top_n: Optional[int] = None,
 ) -> None:
     counts = element_counts_for_selection(pdb_file, selection=selection)
     items = list(counts.items())
@@ -2595,7 +2595,7 @@ def cubic_shell_q_values(
     *,
     include_m1: bool = True,
     return_degeneracy: bool = False,
-) -> tuple[np.ndarray, np.ndarray] | np.ndarray:
+) -> Union[tuple[np.ndarray, np.ndarray], np.ndarray]:
     """
     True shell-aligned |q| values for a cubic box:
       q = (2*pi/L) * sqrt(m), where m = nx^2+ny^2+nz^2 for integer triplets.
@@ -2643,7 +2643,7 @@ def shell_aligned_q_grid(
     q_shell_max_nm1: float = 2.0,
     q_max_nm1: float = 6.0,
     n_linear: int = 25,
-    q_min_nm1: float | None = None,
+    q_min_nm1: Optional[float] = None,
     include_m1: bool = True,
     dedup_tol: float = 1e-6,
 ) -> np.ndarray:
